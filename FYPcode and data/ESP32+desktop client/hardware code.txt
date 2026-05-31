@@ -1,0 +1,268 @@
+from machine import Pin, I2C, Timer
+import time
+import math
+
+class MPU6050:
+    def __init__(self, i2c, addr=0x68):
+        self.i2c = i2c
+        self.addr = addr
+        self.i2c.writeto_mem(self.addr, 0x6B, b'\x00')
+        self.i2c.writeto_mem(self.addr, 0x1C, b'\x00')
+        time.sleep_ms(100)
+        
+    def read_accel(self):
+        data = self.i2c.readfrom_mem(self.addr, 0x3B, 6)
+        ax = self._bytes_to_int(data[0], data[1]) / 16384.0
+        ay = self._bytes_to_int(data[2], data[3]) / 16384.0
+        az = self._bytes_to_int(data[4], data[5]) / 16384.0
+        return ax, ay, az
+    
+    def _bytes_to_int(self, high, low):
+        val = (high << 8) | low
+        if val >= 0x8000:
+            val -= 0x10000
+        return val
+
+
+class RingBuffer:
+    def __init__(self, size):
+        self.size = size
+        self.buffer = [0] * size
+        self.index = 0
+        self.is_full = False
+        
+    def add(self, value):
+        self.buffer[self.index] = value
+        self.index = (self.index + 1) % self.size
+        if self.index == 0:
+            self.is_full = True
+            
+    def get_data(self):
+        if self.is_full:
+            return self.buffer
+        return self.buffer[:self.index]
+    
+    def get_std(self):
+        data = self.get_data()
+        if len(data) < 2:
+            return 0
+        avg = sum(data) / len(data)
+        variance = sum((x - avg) ** 2 for x in data) / len(data)
+        return math.sqrt(variance)
+    
+    def get_peak_to_peak(self):
+        data = self.get_data()
+        if len(data) == 0:
+            return 0
+        return max(data) - min(data)
+    
+    def get_trend(self):
+        data = self.get_data()
+        if len(data) < 3:
+            return 0
+        n = len(data)
+        sum_x = sum(range(n))
+        sum_y = sum(data)
+        sum_xy = sum(i * data[i] for i in range(n))
+        sum_x2 = sum(i * i for i in range(n))
+        slope = (n * sum_xy - sum_x * sum_y) / (n * sum_x2 - sum_x * sum_x) if n > 1 else 0
+        return slope
+
+
+class BehaviorClassifier:
+    def __init__(self):
+        self.ACC_STD_STATIC = 0.06
+        self.ACC_STD_WALK = 0.12
+        
+        self.ACC_PEAK_JUMP = 1.0
+        
+        self.SIT_DOWN_THRESHOLD = -0.15
+        self.STAND_UP_THRESHOLD = 0.15
+        self.TREND_WINDOW = 10
+        
+        self.state = "Standing"
+        self.last_motion_state = "Still"
+        
+        self.state_confirm_count = 0
+        self.CONFIRM_NEEDED = 5
+        
+        self.jump_cooldown = 0
+        self.JUMP_COOLDOWN_TIME = 15
+        
+        self.acc_trend_buffer = RingBuffer(15)
+        
+    def update(self, acc_mag, acc_std, acc_peak):
+        
+        self.acc_trend_buffer.add(acc_mag)
+        trend = self.acc_trend_buffer.get_trend()
+        
+        if self.jump_cooldown > 0:
+            self.jump_cooldown -= 1
+        
+        if acc_peak > self.ACC_PEAK_JUMP and self.jump_cooldown == 0:
+            self.last_motion_state = "Jumping"
+            self.jump_cooldown = self.JUMP_COOLDOWN_TIME
+            return "Jumping"
+        
+        if acc_std > self.ACC_STD_WALK:
+            self.last_motion_state = "Walking"
+            return "Walking"
+        
+        if acc_std < self.ACC_STD_STATIC:
+            
+            if self.state == "Standing" and trend < self.SIT_DOWN_THRESHOLD:
+                self.state = "Sitting"
+                self.state_confirm_count = 0
+                return "Sitting"
+            
+            elif self.state == "Sitting" and trend > self.STAND_UP_THRESHOLD:
+                self.state = "Standing"
+                self.state_confirm_count = 0
+                return "Standing"
+            
+            else:
+                return self.state
+        
+        return self.state
+
+
+class DogBehaviorMonitor:
+    def __init__(self):
+        print("Initializing MPU6050...")
+        self.i2c = I2C(0, scl=Pin(1), sda=Pin(2), freq=400000)
+        self.mpu = MPU6050(self.i2c)
+        print("MPU6050 initialized successfully!")
+        
+        self.acc_buffer = RingBuffer(30)
+        self.acc_short_buffer = RingBuffer(5)
+        
+        self.classifier = BehaviorClassifier()
+        
+        self.initial_calibration()
+        
+    def initial_calibration(self):
+        print("Detecting initial posture...")
+        
+        samples = []
+        for i in range(50):
+            ax, ay, az = self.mpu.read_accel()
+            acc_mag = math.sqrt(ax*ax + ay*ay + az*az)
+            samples.append(acc_mag)
+            time.sleep_ms(20)
+        
+        avg_acc = sum(samples) / len(samples)
+        std_acc = math.sqrt(sum((x - avg_acc) ** 2 for x in samples) / len(samples))
+        
+        if std_acc < 0.08:
+            self.classifier.state = "Standing"
+            print(f"Initial state: Standing (avg_acc={avg_acc:.3f}g, std={std_acc:.3f})")
+        else:
+            print("Warning: Sensor not stationary, please keep the dog still and restart")
+            
+    def run(self):
+        print("\n" + "="*60)
+        print("    Canine Behavior Recognition System v8.0 - Motion Recognition Edition")
+        print("    Behaviors: Standing | Sitting | Walking | Jumping")
+        print("="*60)
+        print("Format: Behavior | Accel Magnitude | Std | Trend")
+        print("-"*60)
+        
+        timer = Timer(0)
+        data_ready = False
+        latest_data = None
+        
+        def timer_callback(t):
+            nonlocal data_ready, latest_data
+            
+            ax, ay, az = self.mpu.read_accel()
+            acc_mag = math.sqrt(ax*ax + ay*ay + az*az)
+            
+            self.acc_buffer.add(acc_mag)
+            self.acc_short_buffer.add(acc_mag)
+            
+            acc_std = self.acc_buffer.get_std()
+            acc_peak = self.acc_short_buffer.get_peak_to_peak()
+            
+            behavior = self.classifier.update(acc_mag, acc_std, acc_peak)
+            
+            trend = self.classifier.acc_trend_buffer.get_trend()
+            latest_data = (behavior, acc_mag, acc_std, trend)
+            data_ready = True
+            
+        timer.init(period=20, mode=Timer.PERIODIC, callback=timer_callback)
+        
+        try:
+            while True:
+                if data_ready:
+                    behavior, acc_mag, acc_std, trend = latest_data
+                    
+                    icons = {"Standing":"🧍", "Sitting":"💺", "Walking":"🚶", "Jumping":"🦘"}
+                    icon = icons.get(behavior, "❓")
+                    
+                    print(f"{icon} {behavior:8s} | acc:{acc_mag:.3f}g | "
+                          f"std:{acc_std:.3f} | trend:{trend:+.3f}")
+                    
+                    data_ready = False
+                time.sleep_ms(1)
+                
+        except KeyboardInterrupt:
+            print("\nProgram terminated")
+        finally:
+            timer.deinit()
+
+
+def debug_mode():
+    print("\nDebug Mode - Motion Observation")
+    print("Please perform the following actions and observe the acceleration trend values:")
+    print("  1. From standing to sitting: trend should be negative")
+    print("  2. From sitting to standing: trend should be positive")
+    print("-"*60)
+    print("Format: Accel Magnitude | Trend Value | Status Hint")
+    print("-"*60)
+    
+    i2c = I2C(0, scl=Pin(1), sda=Pin(2), freq=400000)
+    mpu = MPU6050(i2c)
+    
+    acc_buffer = RingBuffer(15)
+    acc_std_buffer = RingBuffer(30)
+    
+    state = "Standing"
+    
+    while True:
+        ax, ay, az = mpu.read_accel()
+        acc_mag = math.sqrt(ax*ax + ay*ay + az*az)
+        
+        acc_buffer.add(acc_mag)
+        acc_std_buffer.add(acc_mag)
+        
+        trend = acc_buffer.get_trend()
+        acc_std = acc_std_buffer.get_std()
+        
+        if trend < -0.15:
+            hint = "⬇️ Sit down detected"
+            state = "Sitting"
+        elif trend > 0.15:
+            hint = "⬆️ Stand up detected"
+            state = "Standing"
+        elif acc_std < 0.06:
+            hint = f"Still({state})"
+        elif acc_std > 0.12:
+            hint = "🚶 Walking"
+        else:
+            hint = "❓ Transition"
+        
+        print(f"acc:{acc_mag:.3f}g | trend:{trend:+.3f} | std:{acc_std:.3f} | {hint}")
+        
+        time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    MODE = 1
+    
+    if MODE == 1:
+        monitor = DogBehaviorMonitor()
+        monitor.run()
+    else:
+        debug_mode()
+
+# It should be noted that this code has been modified after data collection, so although the dataset is in Chinese, it has been replaced with English here and elsewhere.
